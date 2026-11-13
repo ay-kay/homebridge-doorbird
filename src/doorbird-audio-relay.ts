@@ -6,8 +6,12 @@
  * 9,999,999 bytes (every 20 minutes and 50 seconds) and bursts about three seconds of buffered audio on connect. The relay owns that connection,
  * reconnects immediately when it ends, and hands FFmpeg a steady byte stream at exactly the sample rate on a local TCP port, so FFmpeg never sees the
  * reconnects and the audio timeline stays aligned with wall-clock time (and thus with the video).
+ *
+ * The connection can also die silently: when the Doorbird drops off the network or reboots, the socket stays open without ever delivering another
+ * byte. A stall timeout catches that and reconnects, otherwise FFmpeg would be fed silence forever.
  */
-import { AUDIO_RELAY_GAP_TOLERANCE, AUDIO_RELAY_MAX_QUEUE, AUDIO_RELAY_PRIME, AUDIO_RELAY_RECONNECT_MAX, AUDIO_RELAY_TICK } from "./settings.js";
+import { AUDIO_RELAY_GAP_TOLERANCE, AUDIO_RELAY_MAX_QUEUE, AUDIO_RELAY_PRIME, AUDIO_RELAY_RECONNECT_MAX, AUDIO_RELAY_STALL_TIMEOUT,
+  AUDIO_RELAY_TICK } from "./settings.js";
 import { ClientRequest, IncomingMessage } from "http";
 import { Server, Socket, createServer } from "net";
 import { Logging } from "homebridge";
@@ -22,6 +26,7 @@ export interface AudioRelayOptions {
   log: Logging;
   name: string;
   openReceive: () => ClientRequest;
+  stallTimeout?: number;
 }
 
 export class DoorbirdAudioRelay {
@@ -39,6 +44,8 @@ export class DoorbirdAudioRelay {
   private request: ClientRequest | null = null;
   private response: IncomingMessage | null = null;
   private sent = 0;
+  private stalled = false;
+  private readonly stallTimeout: number;
   private server: Server | null = null;
   private stopped = true;
   private timer: NodeJS.Timeout | null = null;
@@ -51,6 +58,7 @@ export class DoorbirdAudioRelay {
     this.log = options.log;
     this.name = options.name;
     this.openReceive = options.openReceive;
+    this.stallTimeout = options.stallTimeout ?? AUDIO_RELAY_STALL_TIMEOUT;
   }
 
   // Start serving: listen on a local port and connect to the Doorbird.
@@ -119,6 +127,22 @@ export class DoorbirdAudioRelay {
 
     this.request = request;
 
+    // The Doorbird sends a block of audio every 128 ms. A connection that stays quiet, before or after the response headers, is dead.
+    const onStall = (): void => {
+      if(this.request !== request) {
+        return;
+      }
+
+      if(!this.stalled) {
+        this.stalled = true;
+        this.log.warn("%s: No audio from the Doorbird for %s seconds, reconnecting the audio stream.", this.name, this.stallTimeout / 1000);
+      }
+
+      this.scheduleReconnect(true);
+    };
+
+    request.setTimeout(this.stallTimeout, onStall);
+
     request.on("response", (response: IncomingMessage) => {
       if(this.request !== request) {
         response.destroy();
@@ -135,7 +159,14 @@ export class DoorbirdAudioRelay {
       this.response = response;
       this.failures = 0;
 
-      response.on("data", (chunk: Buffer) => this.enqueue(chunk));
+      response.on("data", (chunk: Buffer) => {
+        if(this.stalled) {
+          this.stalled = false;
+          this.log.info("%s: Audio from the Doorbird is back.", this.name);
+        }
+
+        this.enqueue(chunk);
+      });
 
       // The Doorbird ends the stream every 9,999,999 bytes by closing the connection short of its announced length, which Node reports as an
       // aborted response. Reconnect right away: the Doorbird's connect burst covers the gap.
@@ -170,7 +201,11 @@ export class DoorbirdAudioRelay {
     this.response?.removeAllListeners("error");
     this.response?.destroy();
     this.response = null;
+    this.request?.removeAllListeners("timeout");
     this.request?.removeAllListeners("error");
+
+    // Destroying a request that has no response yet emits an error, which must not go unhandled.
+    this.request?.on("error", () => { /* We are done with this request. */ });
     this.request?.destroy();
     this.request = null;
   }

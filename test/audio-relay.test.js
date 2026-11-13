@@ -114,3 +114,62 @@ test("relay pads silence when the Doorbird goes quiet", async () => {
   const silence = data.filter((byte) => byte === 0xFF).length;
   assert.ok(silence > 8000, `expected at least a second of padded silence, got ${silence} bytes`);
 });
+
+// A fake Doorbird whose first connection dies silently, the way the real one does when it drops off the network: the socket stays open and
+// nothing more arrives. Later connections serve audio normally.
+function stallingDoorbird({ respondFirst }) {
+  const state = { connections: 0 };
+  const sockets = new Set();
+  const server = http.createServer((request, response) => {
+    const first = ++state.connections === 1;
+
+    if(first && !respondFirst) {
+      return;
+    }
+
+    response.writeHead(200, { "Content-Type": "audio/basic", "Content-Length": "9999999" });
+    response.write(Buffer.alloc(1024, 0x55));
+
+    if(first) {
+      return;
+    }
+
+    const timer = setInterval(() => response.write(Buffer.alloc(1024, 0x55)), 128);
+
+    response.on("close", () => clearInterval(timer));
+  });
+
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+
+  const close = () => {
+    sockets.forEach((socket) => socket.destroy());
+    server.close();
+  };
+
+  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ close, state, port: server.address().port })));
+}
+
+for(const respondFirst of [ false, true ]) {
+  test("relay reconnects when the Doorbird's audio stream stalls " + (respondFirst ? "after some audio" : "before the response"), async () => {
+    const doorbird = await stallingDoorbird({ respondFirst });
+    const messages = [];
+    const log = Object.assign(() => {}, { debug: () => {}, error: () => {}, info: (message) => messages.push(message),
+      warn: (message) => messages.push(message) });
+    const relay = new DoorbirdAudioRelay({ debug: () => {}, log, name: "Test", stallTimeout: 500,
+      openReceive: () => http.request({ agent: false, hostname: "127.0.0.1", port: doorbird.port, path: "/bha-api/audio-receive.cgi", method: "GET" }) });
+
+    await relay.start();
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    const { data } = await collect(relay, 1000);
+    relay.stop();
+    doorbird.close();
+
+    assert.equal(doorbird.state.connections, 2, "connections");
+    assert.ok(data.filter((byte) => byte === 0x55).length > 4000, "real audio after the reconnect");
+    assert.equal(messages.filter((message) => message.includes("No audio from the Doorbird")).length, 1);
+    assert.equal(messages.filter((message) => message.includes("Audio from the Doorbird is back")).length, 1);
+  });
+}

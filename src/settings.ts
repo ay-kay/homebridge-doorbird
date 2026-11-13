@@ -53,6 +53,7 @@ export const AUDIO_RELAY_GAP_TOLERANCE = 300;   // How long we wait for the Door
 export const AUDIO_RELAY_MAX_QUEUE = 500;       // How much audio we keep queued at most; the Doorbird replays a few seconds on every reconnect.
 export const AUDIO_RELAY_PRIME = 200;           // How much audio we gather before playback to a new client starts.
 export const AUDIO_RELAY_RECONNECT_MAX = 10000; // Longest pause between reconnect attempts after repeated failures.
+export const AUDIO_RELAY_STALL_TIMEOUT = 10000; // How long the Doorbird's audio stream may stay silent before we reconnect it.
 export const AUDIO_RELAY_TICK = 32;             // How often we pace audio out to FFmpeg.
 
 // Livestream buffer: one FFmpeg per Doorbird turns the RTSP video and the relayed audio into fragmented MP4 that feeds the live view and
