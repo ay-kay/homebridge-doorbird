@@ -4,7 +4,8 @@
  *
  * The flow follows the recording delegate in homebridge-unifi-protect (Copyright(C) 2017-2026, HJD, ISC license, see "Third-party code" in README.md): when HomeKit asks for a recording,
  * we hand the livestream buffer's fragments from the keyframe before the prebuffer start into an FFmpeg that transcodes them into the fragmented MP4
- * HomeKit requested, and yield its init segment and 4 s fragments, paced so HomeKit's 5 s timer never runs out.
+ * HomeKit requested, and yield its init segment and 4 s fragments, paced so HomeKit's 5 s timer never runs out. The init segment and the first
+ * fragment (the prebuffer) go out as soon as FFmpeg has them: the hub cannot analyze the event, and notify, before it has them.
  */
 import { BackpressureWriter, FfmpegOptions, FfmpegRecordingProcess, HKSV_TIMEOUT } from "homebridge-plugin-utils";
 import { CameraController, CameraRecordingConfiguration, CameraRecordingDelegate, HAP, HDSProtocolSpecificErrorReason, Logging, PlatformAccessory, RecordingPacket }
@@ -171,8 +172,9 @@ export class DoorbirdRecordingDelegate implements CameraRecordingDelegate {
             this.session.segmentsOut++;
           }
 
-          // HomeKit resets its 5 s timer with every fragment. Hand them over at a steady 4 s pace so FFmpeg's output queues up as a reserve.
-          const delay = (lastYield + pacingInterval) - Date.now();
+          // HomeKit resets its 5 s timer with every fragment. Hand them over at a steady 4 s pace so FFmpeg's output queues up as a reserve. The
+          // init segment and the first fragment are not held back: holding them delayed the first fragment, and with it the notification, by 9 s.
+          const delay = ((segment.kind === "init") || (this.session.segmentsOut <= 1)) ? 0 : (lastYield + pacingInterval) - Date.now();
 
           if(delay > 0) {
             await new Promise<void>((resolve) => {
@@ -187,6 +189,10 @@ export class DoorbirdRecordingDelegate implements CameraRecordingDelegate {
 
           if(!this.transmitting || signal?.aborted) {
             break;
+          }
+
+          if((segment.kind === "media") && (this.session.segmentsOut === 1)) {
+            this.debug("%s: HKSV event %s: first fragment after %s ms.", this.name, this.session.id, Date.now() - this.session.started);
           }
 
           yield { data: segment.bytes, isLast: false };

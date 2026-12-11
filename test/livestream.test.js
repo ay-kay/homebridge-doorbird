@@ -47,6 +47,11 @@ test("A buffer whose video stops is restarted, and the live view is told", async
 
   assert.equal(args[args.indexOf("-timeout") + 1], "10000000");
   assert.ok(args.indexOf("-timeout") < args.indexOf("-i"), "the socket timeout is an input option");
+  assert.equal(args[args.indexOf("-use_wallclock_as_timestamps") + 1], "1");
+  assert.ok(args.indexOf("-use_wallclock_as_timestamps") < args.indexOf("-i"), "wall-clock video timestamps are an input option of the RTSP input");
+  assert.ok(Math.abs(Number(args[args.indexOf("-itsoffset") + 1]) + (Date.now() / 1000)) < 5, "the wall-clock timestamps start at launch time");
+  assert.ok(args.indexOf("-itsoffset") < args.indexOf("-i"), "the offset belongs to the RTSP input");
+  assert.ok(args.includes("-copyts"), "FFmpeg must not shift the timestamps again");
 
   const first = factory.createCalls[0].process;
 

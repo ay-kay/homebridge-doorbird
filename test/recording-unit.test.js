@@ -101,3 +101,46 @@ test("Repeated timeouts of the recording FFmpeg say it fell behind, and only err
   assert.ok(ffmpegWarnings.every((line) => line.includes("error while decoding")));
   assert.equal(lines.debug.filter((line) => line.includes("ffmpeg:")).length, 8);
 });
+
+test("The init segment and the first fragment go out right away, later fragments are paced", async () => {
+  const { lines, livestream } = makeDelegate();
+  const delegate = new DoorbirdRecordingDelegate({ accessory: {}, audioSupport: false, debug: () => {}, ffmpegOptions: {}, fps: 15,
+    hap: { HDSProtocolSpecificErrorReason }, livestream: Object.assign(livestream, { configuredDuration: 10000, isReady: true, on: () => {}, time: 10000 }),
+    log: Object.assign(() => {}, { debug: () => {}, error: () => {}, info: () => {}, warn: () => {} }), name: "Test", verbose: false });
+
+  delegate.recordingActive = true;
+  delegate.config = {};
+  delegate.startTransmitting = () => {
+    delegate.process = {
+      abort: () => {},
+      isTimedOut: false,
+      // FFmpeg has the prebuffer transcoded at once: init segment and two fragments are ready immediately.
+      stream: async function *() {
+        yield { bytes: Buffer.from("init"), kind: "init" };
+        yield { bytes: Buffer.from("media1"), kind: "media" };
+        yield { bytes: Buffer.from("media2"), kind: "media" };
+      }
+    };
+    delegate.transmitting = true;
+    return true;
+  };
+
+  const start = Date.now();
+  const times = [];
+  const controller = new AbortController();
+
+  for await (const packet of delegate.handleRecordingStreamRequest(1, controller.signal)) {
+    times.push({ at: Date.now() - start, data: packet.data.toString() });
+
+    if(times.length === 3) {
+      controller.abort();
+      break;
+    }
+  }
+
+  assert.deepEqual(times.map((time) => time.data), [ "init", "media1", "media2" ]);
+  assert.ok(times[0].at < 200, "init segment at " + times[0].at + " ms");
+  assert.ok(times[1].at < 200, "first fragment at " + times[1].at + " ms");
+  assert.ok(times[2].at >= 4000, "second fragment paced, at " + times[2].at + " ms");
+  assert.equal(lines.warn.length, 0);
+});

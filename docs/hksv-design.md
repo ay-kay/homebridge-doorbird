@@ -149,9 +149,23 @@ DoorBird, without breaking the live view, two-way audio and the relay lock that 
   warnings when they look like an error.
 - Error messages from node-fetch and FFmpeg command lines and output contain the stream URLs with the Doorbird credentials; everything that can
   reach the log goes through `redactUrl()`, which masks them as `scheme://<redacted>@`.
+- The Doorbird's RTSP video timestamps do not follow real time: measured against the VM's NTP clock they ran up to 0.18 % slow for
+  minutes, with occasional catch-ups, about 0.03 % (1 s per hour) slow over 25 minutes. The audio relay paces audio by the wall clock, so audio and video in the buffer drifted apart for as
+  long as the buffer FFmpeg ran (it restarts about once a day, when the Doorbird drops off the network). Reproduced with a simulated slow
+  video clock: FFmpeg's scheduler and muxers hold the stream that is ahead, so the live view's audio fell behind by the accumulated
+  offset, growing without bound, while the video stayed live. The buffer now stamps the video with its arrival time
+  (`-use_wallclock_as_timestamps`), shifted to launch time with `-itsoffset` and kept with `-copyts`. Unshifted wall-clock timestamps
+  (seconds since 1970) made FFmpeg's scheduler stop reading the RTSP input: it waits for the audio, which starts at zero, to catch up.
+- HKSV recordings held back the init segment and the first fragment until 4.5 s and 9 s after the event started, to build a reserve
+  against HomeKit's 5 s timer. The hub can only analyze the event, and notify, once it has them; both now go out at once and only
+  later fragments are paced.
+- `audio-receive.cgi` sometimes answers HTTP 503 for one to two hours after its stream stalled, until the Doorbird's next drop off the
+  network (about daily, drifting later each day). The RTSP stream carries no audio, so there is no fallback; the relay keeps retrying
+  every 10 s and live views have no sound from the door meanwhile.
 
 ## 6. Open risks
 
 - HomeKit's acceptance of our fragments is only testable end to end on the real home hub.
 - One vCPU on the VM: libx264 recording plus Opus live encoding at the same time is the worst case. Measure in phase 3.
-- Audio/video drift of the governor over very long sessions; the 21-minute reconnect is the critical moment.
+- Audio/video drift over very long sessions: solved for the buffer with wall-clock video timestamps (see above). The audio relay's own
+  pacing still depends on the VM's clock being NTP-synchronized.

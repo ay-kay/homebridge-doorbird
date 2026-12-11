@@ -350,6 +350,13 @@ export class DoorbirdLivestream extends EventEmitter<LivestreamEvents> {
       "-rtsp_transport", "tcp",
       // Give up on an RTSP connection that falls silent instead of blocking forever on a dead socket.
       "-timeout", (LIVESTREAM_RTSP_TIMEOUT * 1000).toString(),
+      // Stamp the video with its arrival time, the clock the audio relay paces the audio by. The Doorbird's own video timestamps drift against
+      // real time (measured: up to 0.18 %, about 1 s per hour on average), and the audio drifted against the video with them for as long as
+      // this FFmpeg ran: consumers held the audio back further and further, and HKSV recordings waited for it. Wall-clock timestamps are
+      // absolute, so we shift them to start at launch time like the audio does; -copyts keeps FFmpeg from moving them again. The Doorbird sends
+      // no B-frames, so arrival order is presentation order.
+      "-use_wallclock_as_timestamps", "1",
+      "-itsoffset", "-" + (Date.now() / 1000).toFixed(3),
       "-i", this.rtspUrl,
       "-fflags", "nobuffer",
       "-flags", "low_delay",
@@ -359,6 +366,7 @@ export class DoorbirdLivestream extends EventEmitter<LivestreamEvents> {
       "-ar", "8000",
       "-ac", "1",
       "-i", this.audioRelay.url,
+      "-copyts",
       "-map", "0:v:0",
       "-codec:v", "copy",
       "-map", "1:a:0",
