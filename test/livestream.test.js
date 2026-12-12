@@ -5,15 +5,24 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { format } from "node:util";
 import { DoorbirdLivestream } from "../dist/doorbird-livestream.js";
+import { isVideoKeyframe } from "../dist/doorbird-util.js";
+import { isKeyframe } from "homebridge-plugin-utils";
 import { TestLivestreamProcessFactory, makeBox, makeContainer, makeTrunBox, waitUntil } from "homebridge-plugin-utils/testing";
 
 const initSegment = Buffer.concat([ makeBox("ftyp", Buffer.from("isom")), makeContainer("moov", [ makeBox("mvhd", Buffer.alloc(8)) ]) ]);
-const fragment = (sampleFlagsValue) => Buffer.concat([
-  makeContainer("moof", [ makeContainer("traf", [ makeTrunBox({ sampleFlagsValue, useFirstSampleFlags: true }) ]) ]),
-  makeBox("mdat", Buffer.alloc(16))
+// A track fragment: tfhd (version and flags, track ID) and a trun whose first sample is a sync sample or not.
+const traf = (trackId, sampleFlagsValue) => makeContainer("traf", [
+  makeBox("tfhd", Buffer.from([ 0, 0, 0, 0, 0, 0, 0, trackId ])),
+  makeTrunBox({ sampleFlagsValue, useFirstSampleFlags: true })
 ]);
-const keyframeFragment = fragment(0);
-const nonKeyframeFragment = fragment(0x00010000); // SAMPLE_FLAG_NON_SYNC: what the buffer produces while the Doorbird sends no video.
+const SYNC = 0;
+const NON_SYNC = 0x00010000;
+const fragment = (...trafs) => Buffer.concat([ makeContainer("moof", trafs), makeBox("mdat", Buffer.alloc(16)) ]);
+// The buffer writes video as track 1 and audio as track 2. FFmpeg flags every audio sample as a sync sample.
+const keyframeFragment = fragment(traf(1, SYNC), traf(2, SYNC));
+const nonKeyframeFragment = fragment(traf(1, NON_SYNC), traf(2, SYNC));
+// What the buffer produces while the Doorbird sends no video: the first and only track fragment is audio, with sync samples.
+const audioOnlyFragment = fragment(traf(2, SYNC));
 
 function capturingLog() {
   const lines = { debug: [], error: [], info: [], warn: [] };
@@ -63,7 +72,7 @@ test("A buffer whose video stops is restarted, and the live view is told", async
   // The Doorbird's video goes away: audio-only fragments keep coming, keyframes do not.
   const audioOnly = setInterval(() => {
     try {
-      first.feed(nonKeyframeFragment);
+      first.feed(audioOnlyFragment);
     } catch {
       clearInterval(audioOnly);
     }
@@ -90,4 +99,15 @@ test("A buffer whose video stops is restarted, and the live view is told", async
   assert.ok(lines.info.some((line) => line.includes("Video from the Doorbird is back")));
 
   livestream.stop();
+});
+
+test("Only a sync sample on the video track counts as a keyframe, not the audio-only fragments after the video ended", () => {
+  assert.equal(isVideoKeyframe(keyframeFragment), true);
+  assert.equal(isVideoKeyframe(nonKeyframeFragment), false);
+  assert.equal(isVideoKeyframe(fragment(traf(2, SYNC), traf(1, SYNC))), true, "track order does not matter");
+  assert.equal(isVideoKeyframe(audioOnlyFragment), false);
+  assert.equal(isVideoKeyframe(Buffer.from("garbage")), false);
+
+  // The trap: homebridge-plugin-utils reads only the first track fragment.
+  assert.equal(isKeyframe(audioOnlyFragment), true);
 });

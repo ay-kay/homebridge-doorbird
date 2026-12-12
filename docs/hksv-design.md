@@ -129,6 +129,12 @@ DoorBird, without breaking the live view, two-way audio and the relay lock that 
   port 8557 while port 80 kept delivering audio). FFmpeg produced audio-only fragments forever, live views waited for a keyframe that never came,
   and every HKSV recording ended after 0 seconds. The buffer now passes `-timeout` to the RTSP input and restarts FFmpeg when no keyframe
   arrives for `LIVESTREAM_VIDEO_STALL_TIMEOUT`.
+- That watchdog missed the other way the video ends: during a daily drop the Doorbird closed the RTSP connection cleanly (FIN, the socket sat in
+  CLOSE-WAIT). FFmpeg took that as the end of the video input and muxed the audio alone for 13 hours, with no live view and no HKSV recording.
+  `-timeout` does not apply to an input that has ended. `isKeyframe()` from homebridge-plugin-utils reads only the first track fragment, and in
+  the audio-only fragments that is the audio, whose samples FFmpeg flags as sync samples, so every audio fragment counted as a keyframe. The
+  buffer now uses `isVideoKeyframe()`, which looks at the video track's fragment (track 1) only. Reproduced on the VM with a TCP proxy that
+  closes the connection to the Doorbird; versions before 2.0.0-beta.8 behave the same.
 - The events API (monitor.cgi) used to give up silently: a refused connection (HTTP 401 for a user without rights, 503 while the Doorbird
   reboots) or a Doorbird that was not reachable at Homebridge start left rings and motion dead until a restart, with nothing in the log. It now
   warns with the cause and retries with exponential backoff (`DOORBIRD_EVENTS_RETRY_DELAY` up to `DOORBIRD_EVENTS_RETRY_DELAY_MAX`). An ended

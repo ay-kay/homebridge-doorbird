@@ -17,11 +17,11 @@ import {
   LIVESTREAM_SEGMENT_LENGTH,
   LIVESTREAM_VIDEO_STALL_TIMEOUT
 } from "./settings.js";
-import { FfmpegOptions, LivestreamProcess, LivestreamProcessFactory, isKeyframe, livestreamProcessFactory } from "homebridge-plugin-utils";
+import { FfmpegOptions, LivestreamProcess, LivestreamProcessFactory, livestreamProcessFactory } from "homebridge-plugin-utils";
+import { isVideoKeyframe, redactUrl } from "./doorbird-util.js";
 import { DoorbirdAudioRelay } from "./doorbird-audio-relay.js";
 import { EventEmitter } from "events";
 import { Logging } from "homebridge";
-import { redactUrl } from "./doorbird-util.js";
 
 export type SegmentRole = "blob" | "live";
 
@@ -266,7 +266,7 @@ export class DoorbirdLivestream extends EventEmitter<LivestreamEvents> {
 
   // Buffer a fragment, flag keyframes, and pass it on.
   private processFragment(data: Buffer): void {
-    const keyframe = isKeyframe(data);
+    const keyframe = isVideoKeyframe(data);
 
     if(keyframe) {
       this.lastKeyframe = Date.now();
@@ -306,7 +306,8 @@ export class DoorbirdLivestream extends EventEmitter<LivestreamEvents> {
 
   // The Doorbird can drop its video while FFmpeg's RTSP connection stays open and the audio keeps flowing: FFmpeg then produces audio-only fragments
   // forever, live views wait for a keyframe that never comes, and HKSV records nothing. Measured once as a connection that went silent for 80
-  // minutes. If no keyframe arrives for a while, we end FFmpeg and the restart logic reconnects.
+  // minutes. The Doorbird can also close the RTSP connection cleanly: FFmpeg takes that as the end of the video input and goes on with the
+  // audio alone, for 13 hours once. If no video keyframe arrives for a while, we end FFmpeg and the restart logic reconnects.
   private armStallWatchdog(process: LivestreamProcess): void {
     this.disarmStallWatchdog();
     this.lastKeyframe = Date.now();

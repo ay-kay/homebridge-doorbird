@@ -14,7 +14,7 @@ import { DoorbirdTalkback } from "./doorbird-talkback.js";
 import { DOORBIRD_TALKBACK_IDLE_TIMEOUT, LIVESTREAM_MAX_START_BACKLOG, LIVESTREAM_READY_TIMEOUT, SNAPSHOT_BUFFER_CACHE, SNAPSHOT_BUFFER_MAX_AGE, SNAPSHOT_BUFFER_TIMEOUT,
   SNAPSHOT_RETRY_DELAY, STREAM_RETRIES, STREAM_RETRY_DELAY } from "./settings.js";
 import { SnapshotSource, decodeSnapshot, snapshotSource } from "./doorbird-snapshot.js";
-import { BackpressureWriter, FfmpegOptions, isKeyframe } from "homebridge-plugin-utils";
+import { BackpressureWriter, FfmpegOptions } from "homebridge-plugin-utils";
 import { DoorbirdLivestream } from "./doorbird-livestream.js";
 import { DoorbirdRecordingDelegate } from "./doorbird-recording.js";
 import getPort from "get-port";
@@ -42,7 +42,7 @@ import {
   StreamRequestCallback,
   StreamRequestTypes
 } from "homebridge";
-import { redactUrl } from "./doorbird-util.js";
+import { isVideoKeyframe, redactUrl } from "./doorbird-util.js";
 
 
 type SessionInfo = {
@@ -535,7 +535,7 @@ export class DoorbirdStreamingDelegate implements CameraStreamingDelegate {
 
     const onFragment = (data: Buffer): void => {
       if(!started) {
-        if(!isKeyframe(data) || !livestream.initSegment) {
+        if(!isVideoKeyframe(data) || !livestream.initSegment) {
           return;
         }
 
