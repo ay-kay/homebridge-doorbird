@@ -1,30 +1,35 @@
-# Publish a semver-tagged release to NPM (aka vX.Y.Z).
+# Publish a release to NPM when it is published on GitHub. Prereleases (e.g. 2.0.0-beta.9) get the "beta" tag, so that nobody receives them as an update.
 #
 name: "NPM Publish"
 
 on:
-  push:
-    tags: v[0-9]+.[0-9]+.[0-9]+
   release:
-    types: [created]
+    types: [published]
+
+permissions:
+  contents: read
 
 jobs:
   npm-publish:
     runs-on: ubuntu-latest
     steps:
     - name: Checkout the repository.
-      uses: actions/checkout@v2
+      uses: actions/checkout@v4
 
     - name: Setup the node environment.
-      uses: actions/setup-node@v2.1.5
+      uses: actions/setup-node@v4
       with:
-        node-version: 14 # use the most recent LTS version
+        node-version: 22
         registry-url: https://registry.npmjs.org/
 
     - name: Install the package with a clean slate.
       run: npm ci
 
     - name: Publish the package to NPM.
-      run: npm publish
+      run: |
+        case "$(node -p 'require("./package.json").version')" in
+          *-*) npm publish --tag beta ;;
+          *) npm publish ;;
+        esac
       env:
         NODE_AUTH_TOKEN: ${{ secrets.npm_token }}

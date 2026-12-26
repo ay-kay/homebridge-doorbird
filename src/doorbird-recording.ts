@@ -210,7 +210,8 @@ export class DoorbirdRecordingDelegate implements CameraRecordingDelegate {
       }
     }
 
-    if(terminated || this.process?.isTimedOut) {
+    // Unless HomeKit closed the stream itself, tell it that this was all, whatever the reason: it waits for more otherwise, and refuses new recordings.
+    if(!signal?.aborted) {
       yield { data: END_OF_STREAM, isLast: true };
     }
   }

@@ -10,14 +10,14 @@ import { FfmpegProcess } from "./doorbird-ffmpeg.js";
 import { DoorbirdPlatform } from "./doorbird-platform.js";
 import { ClientRequest } from "http";
 import { DoorbirdStation } from "./doorbird-station.js";
-import { DoorbirdTalkback } from "./doorbird-talkback.js";
+import { DoorbirdTalkback, probeUdpPort } from "./doorbird-talkback.js";
 import { DOORBIRD_TALKBACK_IDLE_TIMEOUT, LIVESTREAM_MAX_START_BACKLOG, LIVESTREAM_READY_TIMEOUT, SNAPSHOT_BUFFER_CACHE, SNAPSHOT_BUFFER_MAX_AGE, SNAPSHOT_BUFFER_TIMEOUT,
   SNAPSHOT_RETRY_DELAY, STREAM_RETRIES, STREAM_RETRY_DELAY } from "./settings.js";
 import { SnapshotSource, decodeSnapshot, snapshotSource } from "./doorbird-snapshot.js";
 import { BackpressureWriter, FfmpegOptions } from "homebridge-plugin-utils";
 import { DoorbirdLivestream } from "./doorbird-livestream.js";
 import { DoorbirdRecordingDelegate } from "./doorbird-recording.js";
-import getPort from "get-port";
+import { isIPv6 } from "node:net";
 // A precompiled ffmpeg binary that meets our requirements, if available.
 import pathToFfmpeg from "ffmpeg-for-homebridge";
 import {
@@ -87,7 +87,7 @@ export class DoorbirdStreamingDelegate implements CameraStreamingDelegate {
   pendingSessions: Record<string, SessionInfo> = {};
   ongoingSessions: Record<string, FfmpegProcess> = {};
   audioSessions: Record<string, DoorbirdAudioProxy> = {};
-  private launches: Record<string, { attempts: number, command: string, videoReturnPort: number }> = {};
+  private launches: Record<string, { address: string, attempts: number, command: string, videoReturnPort: number }> = {};
   private bufferSessions: Record<string, { livestream: DoorbirdLivestream, onFragment: (data: Buffer) => void, onRestart: () => void, writer: BackpressureWriter }> = {};
 
   // The last snapshot from the livestream buffer, and a decode in progress.
@@ -339,9 +339,20 @@ export class DoorbirdStreamingDelegate implements CameraStreamingDelegate {
 
   // Prepare to launch the video stream.
   async prepareStream(request: PrepareStreamRequest, callback: PrepareStreamCallback): Promise<void> {
-    const videoReturnPort = await getPort();
+    const socketType = isIPv6(request.targetAddress) ? "udp6" : "udp4";
+    const videoReturnPort = await probeUdpPort(0, socketType);
+    let audioReturnPort = await probeUdpPort(0, socketType);
+
+    while(audioReturnPort && (audioReturnPort === videoReturnPort)) {
+      audioReturnPort = await probeUdpPort(0, socketType); // eslint-disable-line no-await-in-loop
+    }
+
+    if(!videoReturnPort || !audioReturnPort) {
+      callback(new Error(this.name + ": No free UDP port for the video stream."));
+      return;
+    }
+
     const videoSSRC = this.hap.CameraController.generateSynchronisationSource();
-    const audioReturnPort = await getPort();
     const audioSSRC = this.hap.CameraController.generateSynchronisationSource();
 
     const sessionInfo: SessionInfo = {
@@ -436,9 +447,9 @@ export class DoorbirdStreamingDelegate implements CameraStreamingDelegate {
         return;
       }
 
+      // The buffer keeps trying: HomeKit Secure Video may need it, and its audio relay is where the direct stream gets its sound from.
       if(!useBuffer) {
         this.log.warn("%s: The livestream buffer is not ready, streaming directly from the Doorbird.", this.name);
-        livestream.release("live:" + request.sessionID);
       }
     }
 
@@ -456,7 +467,7 @@ export class DoorbirdStreamingDelegate implements CameraStreamingDelegate {
 
       // Grab the audio URL and add it to the input pipeline.
       if(audioProxy) {
-        fcmd += " " + lowLatency + " -f mulaw -ar 8000 -ac 1 -i " + this.doorbird.audioUrl;
+        fcmd += " " + lowLatency + " -f mulaw -ar 8000 -ac 1 -i " + (livestream?.audioUrl ?? this.doorbird.audioUrl);
       }
     }
 
@@ -477,7 +488,7 @@ export class DoorbirdStreamingDelegate implements CameraStreamingDelegate {
       " -f rtp" +
       " -srtp_out_suite AES_CM_128_HMAC_SHA1_80" +
       " -srtp_out_params " + sessionInfo.videoSRTP.toString("base64") +
-      " srtp://" + sessionInfo.address + ":" + sessionInfo.videoPort +
+      " srtp://" + (isIPv6(sessionInfo.address) ? "[" + sessionInfo.address + "]" : sessionInfo.address) + ":" + sessionInfo.videoPort +
       "?rtcpport=" + sessionInfo.videoPort +"&localrtcpport=" + sessionInfo.videoPort + "&pkt_size=" + videomtu;
 
     // Assemble the final video command line.
@@ -504,11 +515,11 @@ export class DoorbirdStreamingDelegate implements CameraStreamingDelegate {
 
     // Remember how we launched this session so we can retry if the Doorbird is busy. Sessions fed from the buffer need no retries.
     if(!useBuffer) {
-      this.launches[request.sessionID] = { attempts: 0, command: fcmd, videoReturnPort: sessionInfo.videoReturnPort };
+      this.launches[request.sessionID] = { address: sessionInfo.address, attempts: 0, command: fcmd, videoReturnPort: sessionInfo.videoReturnPort };
     }
 
     // Combine everything and start an instance of FFmpeg.
-    const ffmpeg = new FfmpegProcess(this, request.sessionID, fcmd, sessionInfo.videoReturnPort, callback);
+    const ffmpeg = new FfmpegProcess(this, request.sessionID, fcmd, sessionInfo.address, sessionInfo.videoReturnPort, callback);
 
     // Some housekeeping for our FFmpeg sessions.
     this.ongoingSessions[request.sessionID] = ffmpeg;
@@ -630,7 +641,7 @@ export class DoorbirdStreamingDelegate implements CameraStreamingDelegate {
   // Close a video stream.
   // Retry a stream whose FFmpeg exited before it produced anything. The Doorbird has few concurrent stream slots and refuses new
   // streams while it handles a ring or motion event itself, which otherwise leaves HomeKit without video for 10-20 seconds.
-  public retryStream(sessionId: string, callback: StreamRequestCallback): boolean {
+  public retryStream(sessionId: string, callback?: StreamRequestCallback): boolean {
     const launch = this.launches[sessionId];
 
     if(!launch || !this.ongoingSessions[sessionId] || (launch.attempts >= STREAM_RETRIES)) {
@@ -647,7 +658,7 @@ export class DoorbirdStreamingDelegate implements CameraStreamingDelegate {
         return;
       }
 
-      this.ongoingSessions[sessionId] = new FfmpegProcess(this, sessionId, launch.command, launch.videoReturnPort, callback);
+      this.ongoingSessions[sessionId] = new FfmpegProcess(this, sessionId, launch.command, launch.address, launch.videoReturnPort, callback);
     }, STREAM_RETRY_DELAY);
 
     return true;
@@ -664,9 +675,10 @@ export class DoorbirdStreamingDelegate implements CameraStreamingDelegate {
         bufferSession.livestream.off("fragment", bufferSession.onFragment);
         bufferSession.livestream.off("restarting", bufferSession.onRestart);
         bufferSession.writer.abort();
-        bufferSession.livestream.release("live:" + sessionId);
         delete this.bufferSessions[sessionId];
       }
+
+      this.doorbird.livestream?.release("live:" + sessionId);
 
       if(this.audioSessions[sessionId]) {
         this.audioSessions[sessionId].close();
@@ -684,7 +696,10 @@ export class DoorbirdStreamingDelegate implements CameraStreamingDelegate {
     } catch(error) {
       this.log.error("%s: Error occurred terminating video process: %s", this.name, redactUrl(String(error)));
     } finally {
-      this.needNightVision = false;
+      // Another viewer may still need the light.
+      if(!Object.keys(this.pendingSessions).length && !Object.keys(this.ongoingSessions).length) {
+        this.needNightVision = false;
+      }
     }
   }
 }

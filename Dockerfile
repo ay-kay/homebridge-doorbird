@@ -22,7 +22,8 @@ RUN npm install --omit=dev --no-fund --no-audit homebridge@^2 /tmp/homebridge-do
     mkdir /data && chown node:node /data
 COPY docker/doorbird-check.js ./
 
-# config.json, pairing data (persist/) and cached accessories live here. Set TZ in the environment (see docker-compose.yml) for local timestamps.
+# config.json, pairing data (persist/) and cached accessories live here. Set TZ in the environment (see docker-compose.yml) for local timestamps
+# and for the night vision options that only apply at night: with UTC, they have no effect.
 VOLUME /data
 USER node
 

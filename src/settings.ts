@@ -51,6 +51,7 @@ export const SNAPSHOT_BUFFER_TIMEOUT = 3000;     // How long FFmpeg may take to 
 // Audio relay: the one connection to the Doorbird's audio, served to FFmpeg locally. Times in milliseconds.
 export const AUDIO_RELAY_GAP_TOLERANCE = 300;   // How long we wait for the Doorbird before we fill the gap with silence.
 export const AUDIO_RELAY_MAX_QUEUE = 500;       // How much audio we keep queued at most; the Doorbird replays a few seconds on every reconnect.
+export const AUDIO_RELAY_MIN_CONNECTION = 5000; // A connection that ends sooner than this counts as a failure, so we do not reconnect in a tight loop.
 export const AUDIO_RELAY_PRIME = 200;           // How much audio we gather before playback to a new client starts.
 export const AUDIO_RELAY_RECONNECT_MAX = 10000; // Longest pause between reconnect attempts after repeated failures.
 export const AUDIO_RELAY_STALL_TIMEOUT = 10000; // How long the Doorbird's audio stream may stay silent before we reconnect it.

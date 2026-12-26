@@ -24,6 +24,8 @@ import {
   PlatformAccessory
 } from "homebridge";
 import {
+  DOORBIRD_EVENTS_RETRY_DELAY,
+  DOORBIRD_EVENTS_RETRY_DELAY_MAX,
   DOORBIRD_MOTION_DURATION,
   DOORBIRD_NIGHTVISION_DURATION,
   DOORBIRD_UNLOCK_DURATION,
@@ -45,15 +47,18 @@ export class DoorbirdStation {
   ffmpegOptions: FfmpegOptions | null = null;
   private hap: HAP;
   livestream: DoorbirdLivestream | null = null;
+  private loginRetryTimer?: NodeJS.Timeout;
   private lockEventTimers: { [index: string]: NodeJS.Timeout };
   private nightVision: boolean;
   private nightVisionTimer!: NodeJS.Timeout;
   options: string[];
   private log: Logging;
+  private motionCommand = false;
   private motionEvent: boolean;
   name: string;
   private primaryRelay: string;
   private relayCurrentState: { [index: string]: CharacteristicValue};
+  private shutdown = false;
   private relayTargetState: { [index: string]: CharacteristicValue};
   snapshotUrl!: string;
   private streamingDelegate: DoorbirdStreamingDelegate;
@@ -90,22 +95,58 @@ export class DoorbirdStation {
 
     // Initialize our connection to the Doorbird API and instantiate our accessory.
     this.dbApi = new DoorbirdApi(platform, this.name, doorbirdConfig.ip, doorbirdConfig.username, doorbirdConfig.password);
-    this.api.on(APIEvent.SHUTDOWN, () => this.dbApi.stopEventMonitor());
+    this.api.on(APIEvent.SHUTDOWN, () => {
+      this.shutdown = true;
+      clearTimeout(this.loginRetryTimer);
+      this.dbApi.stopEventMonitor();
+    });
     this.configureDoorbird().catch((error: unknown) => {
       this.log.error("%s: Error configuring the Doorbird: %s", this.name, redactUrl(error instanceof Error ? error.message : String(error)));
     });
   }
 
+  // Log in to the Doorbird, however long it takes: after a power failure, Homebridge is often up before the Doorbird.
+  // Returns its MAC address, or null if Homebridge shuts down first.
+  private async login(): Promise<string | null> {
+    let delay = DOORBIRD_EVENTS_RETRY_DELAY;
+
+    for(let first = true; ; first = false) {
+      const success = await this.dbApi.login(first); // eslint-disable-line no-await-in-loop
+
+      // Homebridge shut down in the meantime. A successful login has opened the events connection again.
+      if(this.shutdown) {
+        this.dbApi.stopEventMonitor();
+        return null;
+      }
+
+      if(success && this.dbApi.mac) {
+        return this.dbApi.mac;
+      }
+
+      if(first) {
+        this.log.warn("%s: Unable to log in to the Doorbird, retrying until it works.", this.dbApi.getName());
+      }
+
+      const pause = delay;
+
+      await new Promise((resolve) => { // eslint-disable-line no-await-in-loop
+        this.loginRetryTimer = setTimeout(resolve, pause);
+      });
+
+      delay = Math.min(delay * 2, DOORBIRD_EVENTS_RETRY_DELAY_MAX);
+    }
+  }
+
   // Configure the Doorbird for HomeKit.
   private async configureDoorbird(): Promise<boolean> {
+    const mac = await this.login();
 
-    // Login to the Doorbird.
-    if(!(await this.dbApi.login()) || !this.dbApi.mac) {
+    if(!mac) {
       return false;
     }
 
     // Generate this Doorbird's unique identifier.
-    const uuid = this.hap.uuid.generate(this.dbApi.mac);
+    const uuid = this.hap.uuid.generate(mac);
 
     // See if we already know about this accessory or if it's truly new. If it is new, add it to HomeKit.
     if((this.accessory = this.platform.accessories.find((x: PlatformAccessory) => x.UUID === uuid)!) === undefined) {
@@ -124,6 +165,8 @@ export class DoorbirdStation {
       this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [this.accessory]);
       this.platform.accessories.push(this.accessory);
     }
+
+    this.platform.removeStaleAccessories();
 
     // Assign a name, if we don't have one yet from the accessory.
     if(!this.name) {
@@ -273,6 +316,12 @@ export class DoorbirdStation {
       .on(CharacteristicEventTypes.SET, async (value: CharacteristicValue, callback: CharacteristicSetCallback) => {
         let resetLight = false;
 
+        // Switching off a light that is off already is not a request to switch it on.
+        if(!value && !this.nightVision) {
+          callback(null);
+          return;
+        }
+
         // If night vision is already active, we're done. Reset our bulb status to what it should be.
         if(this.nightVision) {
           this.log("%s: Doorbird night vision is already active.", this.name);
@@ -370,6 +419,8 @@ export class DoorbirdStation {
 
           // Update our current state.
           this.relayCurrentState[relay] = this.hap.Characteristic.LockCurrentState.UNSECURED;
+          this.relayTargetState[relay] = this.hap.Characteristic.LockTargetState.UNSECURED;
+          relayService.getCharacteristic(this.hap.Characteristic.LockCurrentState).updateValue(this.relayCurrentState[relay]);
           this.log("%s: Relay %s unlocked.", this.name, relay);
 
           // The Doorbird will automatically lock the relay after a few seconds.
@@ -391,10 +442,9 @@ export class DoorbirdStation {
         });
     }
 
-    // No relays configured...we error out.
+    // The doorbell and the camera work without a relay.
     if(!this.primaryRelay) {
-      this.log("%s: no relays have been configured. The Doorbird must have at least one active relay.", this.name);
-      return false;
+      this.log("%s: No relay is available in HomeKit.", this.name);
     }
 
     return true;
@@ -562,6 +612,11 @@ export class DoorbirdStation {
       return;
     }
 
+    // A ring has its own script, so we only run this one for real motion, but also while HomeKit still shows the motion of a ring.
+    if(cause === "motion") {
+      this.runMotionCommand();
+    }
+
     // If we already have a motion inflight, allow the event to complete so we don't spam users.
     if(this.motionEvent) {
       return;
@@ -586,21 +641,29 @@ export class DoorbirdStation {
       self.motionEvent = false;
       self.debug("%s: Resetting motion event.", this.name);
     }, 1000 * DOORBIRD_MOTION_DURATION);
+  }
 
-    // If configured, trigger a command line script. A ring has its own script, so we only run this one for real motion.
-    if((cause === "motion") && this.config.cmdMotion) {
-      this.log("%s: Executing motion command: %s.", this.name, redactUrl(this.config.cmdMotion));
-      exec(this.config.cmdMotion, (error) => {
-        if(error) {
-          this.log("%s: Error executing motion command: %s", this.name, redactUrl(String(error)));
-        }
-      });
+  // If configured, trigger a command line script on motion, at most once per DOORBIRD_MOTION_DURATION.
+  private runMotionCommand(): void {
+    if(!this.config.cmdMotion || this.motionCommand) {
+      return;
     }
 
+    this.motionCommand = true;
+    setTimeout(() => {
+      this.motionCommand = false;
+    }, 1000 * DOORBIRD_MOTION_DURATION);
+
+    this.log("%s: Executing motion command: %s.", this.name, redactUrl(this.config.cmdMotion));
+    exec(this.config.cmdMotion, (error) => {
+      if(error) {
+        this.log("%s: Error executing motion command: %s", this.name, redactUrl(String(error)));
+      }
+    });
   }
 
   // Doorbell event processing from Doorbird and delivered to HomeKit.
-  private async doorbellEventHandler(): Promise<void> {
+  private doorbellEventHandler(): void {
 
     if(!this.accessory) {
       return;
@@ -612,9 +675,9 @@ export class DoorbirdStation {
       return;
     }
 
-    // Should we use night vision?
+    // Should we use night vision? The ring does not wait for the light, a slow Doorbird can take seconds to switch it on.
     if(this.config.nightVisionDoorbell || (this.config.nightVisionDoorbellNight && this.platform.isNight())) {
-      await this.activateNightVision();
+      void this.activateNightVision();
     }
 
     // Tell HomeKit about the doorbell event.

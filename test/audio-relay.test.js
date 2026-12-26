@@ -98,6 +98,31 @@ test("relay reconnects when the Doorbird ends the stream and keeps the byte coun
   assert.ok(Math.abs(data.length - expected) < 2400, `got ${data.length} bytes, expected about ${Math.round(expected)}`);
 });
 
+test("relay serves several clients at once from one Doorbird connection", async () => {
+  const doorbird = await fakeDoorbird({});
+  const relay = new DoorbirdAudioRelay({ debug: () => {}, log: quietLog, name: "Test",
+    openReceive: () => http.request({ hostname: "127.0.0.1", port: doorbird.port, path: "/bha-api/audio-receive.cgi", method: "GET" }) });
+
+  await relay.start();
+
+  const first = collect(relay, 3000);
+
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+
+  const results = await Promise.all([ first, collect(relay, 1500) ]);
+
+  relay.stop();
+  doorbird.server.close();
+  assert.equal(doorbird.state.connections, 1);
+
+  for(const { data, elapsed } of results) {
+    const expected = ((elapsed - 200) / 1000) * 8000;
+
+    assert.ok(Math.abs(data.length - expected) < 1600, `got ${data.length} bytes, expected about ${Math.round(expected)}`);
+    assert.equal(data.indexOf(0xFF), -1, "no silence was padded while the Doorbird kept sending");
+  }
+});
+
 test("relay pads silence when the Doorbird goes quiet", async () => {
   const doorbird = await fakeDoorbird({ endAfter: 2048 });
   let allowConnections = 1;

@@ -7,7 +7,7 @@ import { DoorbirdStation } from "./doorbird-station.js";
 import { DoorbirdConfig } from "./doorbird-types.js";
 import { API, APIEvent, DynamicPlatformPlugin, Logging, PlatformAccessory, PlatformConfig } from "homebridge";
 import { FfmpegCodecs, FfmpegOptions, HomebridgePluginLogging } from "homebridge-plugin-utils";
-import { DOORBIRD_FFMPEG_OPTIONS } from "./settings.js";
+import { DOORBIRD_FFMPEG_OPTIONS, PLATFORM_NAME, PLUGIN_NAME } from "./settings.js";
 import { DoorbirdStreamingDelegate } from "./doorbird-stream.js";
 import { redactUrl } from "./doorbird-util.js";
 import util from "util";
@@ -20,6 +20,8 @@ export class DoorbirdPlatform implements DynamicPlatformPlugin {
   readonly api: API;
   private readonly doorbirds: DoorbirdStation[] = [];
   private ffmpegCodecs?: Promise<FfmpegCodecs | null>;
+  private skippedDoorbirds = false;
+  private warnedAboutNight = false;
 
   constructor(log: Logging, config: PlatformConfig, api: API) {
     this.api = api;
@@ -73,13 +75,15 @@ export class DoorbirdPlatform implements DynamicPlatformPlugin {
       // We need an IP address, or there's nothing to do.
       if(!doorbirdStationConfig.ip) {
         this.log("No host or IP address has been configured.");
-        return;
+        this.skippedDoorbirds = true;
+        continue;
       }
 
       // We need login credentials or we're skipping this one.
       if(!doorbirdStationConfig.username || !doorbirdStationConfig.password) {
         this.log("No Doorbird login credentials have been configured.");
-        return;
+        this.skippedDoorbirds = true;
+        continue;
       }
 
       // Validate our night vision settings.
@@ -90,8 +94,33 @@ export class DoorbirdPlatform implements DynamicPlatformPlugin {
       doorbirdStationConfig.nightVisionSnapshotNight = doorbirdStationConfig.nightVisionSnapshotNight === true;
       doorbirdStationConfig.nightVisionVideoNight = doorbirdStationConfig.nightVisionVideoNight === true;
 
+      // Find out now, not at the first ring in the dark, if we cannot tell day from night.
+      if(doorbirdStationConfig.nightVisionDoorbellNight || doorbirdStationConfig.nightVisionSnapshotNight || doorbirdStationConfig.nightVisionVideoNight) {
+        this.isNight();
+      }
+
       this.doorbirds.push(new DoorbirdStation(this, doorbirdStationConfig));
     }
+
+    this.removeStaleAccessories();
+  }
+
+  // Remove Doorbirds from HomeKit that are no longer configured. Only the Doorbird itself tells us which accessory is its own, so we wait until each of
+  // them has answered: removing one that is merely unreachable would destroy the user's rooms and automations.
+  public removeStaleAccessories(): void {
+    if(this.skippedDoorbirds || this.doorbirds.some((doorbird) => !doorbird.accessory)) {
+      return;
+    }
+
+    const stale = this.accessories.filter((accessory) => !this.doorbirds.some((doorbird) => doorbird.accessory === accessory));
+
+    if(!stale.length) {
+      return;
+    }
+
+    stale.forEach((accessory) => this.log("%s: Removing from HomeKit, it is no longer configured.", accessory.displayName));
+    this.accessories = this.accessories.filter((accessory) => !stale.includes(accessory));
+    this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, stale);
   }
 
   // FFmpeg options for homebridge-plugin-utils' FFmpeg processes. FFmpeg is probed once for all Doorbirds.
@@ -131,6 +160,12 @@ export class DoorbirdPlatform implements DynamicPlatformPlugin {
   isNight(): boolean {
     // daynight is a CommonJS module with a default export; under ESM the import is the module namespace.
     const dayNight = daynight.default();
+
+    if(dayNight.error && !this.warnedAboutNight) {
+      this.warnedAboutNight = true;
+      this.log.warn("Night vision at night is not available, we cannot tell day from night: %s. Set the time zone of this computer or container to a city, " +
+        "e.g. TZ=Europe/Berlin.", dayNight.error.message);
+    }
 
     // If we can't figure out if it's night, always assume it's day.
     return dayNight.error ? false : dayNight.dark;

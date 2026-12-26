@@ -126,6 +126,8 @@ Depending on your situation, you might benefit from having Doorbird's infrared l
 
 This plugin supports the ability to enable night vision when the doorbell rings, HomeKit requests snapshots, or stream video. Night vision can be always-on or activated only at night, for supported events.
 
+To tell day from night, the plugin needs to know roughly where you are. It takes that from the time zone of the computer or container Homebridge runs on, which must name a city, e.g. `TZ=Europe/Berlin`. With `UTC`, the options for the night have no effect.
+
 See [advanced configuration](#advanced-config) for more details, or configure this plugin using the Homebridge webUI.
 
 ### Command line scripts.

@@ -9,9 +9,11 @@
  *
  * The connection can also die silently: when the Doorbird drops off the network or reboots, the socket stays open without ever delivering another
  * byte. A stall timeout catches that and reconnects, otherwise FFmpeg would be fed silence forever.
+ *
+ * There can be several FFmpegs: the livestream buffer, and live views that stream the video directly while the buffer is not ready.
  */
-import { AUDIO_RELAY_GAP_TOLERANCE, AUDIO_RELAY_MAX_QUEUE, AUDIO_RELAY_PRIME, AUDIO_RELAY_RECONNECT_MAX, AUDIO_RELAY_STALL_TIMEOUT,
-  AUDIO_RELAY_TICK } from "./settings.js";
+import { AUDIO_RELAY_GAP_TOLERANCE, AUDIO_RELAY_MAX_QUEUE, AUDIO_RELAY_MIN_CONNECTION, AUDIO_RELAY_PRIME, AUDIO_RELAY_RECONNECT_MAX,
+  AUDIO_RELAY_STALL_TIMEOUT, AUDIO_RELAY_TICK } from "./settings.js";
 import { ClientRequest, IncomingMessage } from "http";
 import { Server, Socket, createServer } from "net";
 import { Logging } from "homebridge";
@@ -29,21 +31,33 @@ export interface AudioRelayOptions {
   stallTimeout?: number;
 }
 
+// Audio that waits to be sent.
+interface AudioQueue {
+  blocks: Buffer[];
+  bytes: number;
+}
+
+// An FFmpeg that reads from us, with its own position on the clock.
+interface RelayClient {
+  emptySince: number;
+  epoch: number;
+  queue: AudioQueue;
+  sent: number;
+  socket: Socket;
+}
+
 export class DoorbirdAudioRelay {
-  private client: Socket | null = null;
+  private readonly clients = new Set<RelayClient>();
+  private connected = 0;
   private readonly debug: (message: string, ...parameters: unknown[]) => void;
-  private emptySince = 0;
-  private epoch = 0;
   private failures = 0;
   private readonly log: Logging;
   private readonly name: string;
   private readonly openReceive: () => ClientRequest;
-  private queue: Buffer[] = [];
-  private queued = 0;
+  private recent: AudioQueue = { blocks: [], bytes: 0 };
   private reconnectTimer: NodeJS.Timeout | null = null;
   private request: ClientRequest | null = null;
   private response: IncomingMessage | null = null;
-  private sent = 0;
   private stalled = false;
   private readonly stallTimeout: number;
   private server: Server | null = null;
@@ -95,12 +109,11 @@ export class DoorbirdAudioRelay {
     this.clearReconnect();
     this.stopTicking();
     this.closeReceive();
-    this.client?.destroy();
-    this.client = null;
+    this.clients.forEach((client) => client.socket.destroy());
+    this.clients.clear();
     this.server?.close();
     this.server = null;
-    this.queue = [];
-    this.queued = 0;
+    this.recent = { blocks: [], bytes: 0 };
 
     this.debug("%s: Audio relay stopped (received %s KiB, padded %s ms, dropped %s ms, reconnects %s).", this.name,
       Math.round(this.statistics.received / 1024), Math.round(this.statistics.padded / 8), Math.round(this.statistics.dropped / 8), this.statistics.reconnects);
@@ -125,6 +138,7 @@ export class DoorbirdAudioRelay {
 
     const request = this.openReceive();
 
+    this.connected = 0;
     this.request = request;
 
     // The Doorbird sends a block of audio every 128 ms. A connection that stays quiet, before or after the response headers, is dead.
@@ -157,7 +171,7 @@ export class DoorbirdAudioRelay {
       }
 
       this.response = response;
-      this.failures = 0;
+      this.connected = Date.now();
 
       response.on("data", (chunk: Buffer) => {
         if(this.stalled) {
@@ -219,10 +233,16 @@ export class DoorbirdAudioRelay {
 
     this.statistics.reconnects++;
 
-    // A clean end gets an immediate reconnect, failures back off up to a limit.
-    const delay = failed ? Math.min(1000 * Math.pow(2, this.failures++), AUDIO_RELAY_RECONNECT_MAX) : 0;
+    // This connection worked, so whatever failed before it is history.
+    if(this.connected && ((Date.now() - this.connected) >= AUDIO_RELAY_MIN_CONNECTION)) {
+      this.failures = 0;
+    }
 
-    if(failed && (this.failures === 3)) {
+    // A clean end gets an immediate reconnect, unless it happens again right away. That and failures back off up to a limit.
+    const attempt = failed ? this.failures : this.failures - 1;
+    const delay = (attempt < 0) ? 0 : Math.min(1000 * Math.pow(2, attempt), AUDIO_RELAY_RECONNECT_MAX);
+
+    if(++this.failures === 3) {
       this.log.warn("%s: The Doorbird audio stream keeps failing, retrying every %s seconds.", this.name, AUDIO_RELAY_RECONNECT_MAX / 1000);
     }
 
@@ -239,50 +259,66 @@ export class DoorbirdAudioRelay {
     }
   }
 
-  // Queue audio from the Doorbird. The queue is capped: after a reconnect the Doorbird replays a few seconds we have already padded with silence.
+  // Queue audio from the Doorbird for every client. The queues are capped: after a reconnect the Doorbird replays a few seconds we have already padded
+  // with silence. The most recent audio is also kept for the next client.
   private enqueue(chunk: Buffer): void {
     this.statistics.received += chunk.length;
-    this.queue.push(chunk);
-    this.queued += chunk.length;
 
-    this.trimQueue((AUDIO_RELAY_MAX_QUEUE / 1000) * BYTES_PER_SECOND);
-  }
-
-  // Drop the oldest audio until at most limit bytes are queued.
-  private trimQueue(limit: number): void {
-    while((this.queued > limit) && this.queue.length) {
-      const excess = this.queued - limit;
-      const head = this.queue[0];
-
-      if(head.length <= excess) {
-        this.queue.shift();
-        this.queued -= head.length;
-        this.statistics.dropped += head.length;
-      } else {
-        this.queue[0] = head.subarray(excess);
-        this.queued -= excess;
-        this.statistics.dropped += excess;
-      }
+    for(const { queue } of this.clients) {
+      queue.blocks.push(chunk);
+      queue.bytes += chunk.length;
+      this.statistics.dropped += DoorbirdAudioRelay.trim(queue, AUDIO_RELAY_MAX_QUEUE);
     }
+
+    this.recent.blocks.push(chunk);
+    this.recent.bytes += chunk.length;
+    DoorbirdAudioRelay.trim(this.recent, AUDIO_RELAY_PRIME);
   }
 
-  // A new FFmpeg client. There is only ever one; a newcomer replaces the old one.
+  // Drop the oldest audio until at most duration milliseconds are queued. Returns the number of bytes dropped.
+  private static trim(queue: AudioQueue, duration: number): number {
+    const dropped = Math.max(queue.bytes - ((duration / 1000) * BYTES_PER_SECOND), 0);
+
+    DoorbirdAudioRelay.take(queue, dropped);
+
+    return dropped;
+  }
+
+  // Take up to size bytes from the front of a queue.
+  private static take(queue: AudioQueue, size: number): Buffer[] {
+    const parts: Buffer[] = [];
+
+    while((size > 0) && queue.blocks.length) {
+      const head = queue.blocks[0];
+      const part = head.subarray(0, size);
+
+      if(part.length === head.length) {
+        queue.blocks.shift();
+      } else {
+        queue.blocks[0] = head.subarray(size);
+      }
+
+      parts.push(part);
+      queue.bytes -= part.length;
+      size -= part.length;
+    }
+
+    return parts;
+  }
+
+  // A new FFmpeg client. It starts close to live, with the little audio we keep, and playback begins once that has been primed: from then on, the byte
+  // count follows the wall clock.
   private acceptClient(socket: Socket): void {
-    this.client?.destroy();
-    this.client = socket;
-    this.sent = 0;
-    this.emptySince = 0;
+    const client: RelayClient = { emptySince: 0, epoch: Date.now() + AUDIO_RELAY_PRIME, queue: { blocks: [ ...this.recent.blocks ], bytes: this.recent.bytes },
+      sent: 0, socket };
 
-    // Start close to live: whatever queued up while nobody was listening is history.
-    this.trimQueue((AUDIO_RELAY_PRIME / 1000) * BYTES_PER_SECOND);
-
-    // Playback starts once a little audio has been primed, then the byte count follows the wall clock.
-    this.epoch = Date.now() + AUDIO_RELAY_PRIME;
+    this.clients.add(client);
 
     socket.on("error", () => { /* The client went away, the close handler cleans up. */ });
     socket.on("close", () => {
-      if(this.client === socket) {
-        this.client = null;
+      this.clients.delete(client);
+
+      if(!this.clients.size) {
         this.stopTicking();
       }
     });
@@ -292,7 +328,7 @@ export class DoorbirdAudioRelay {
 
   private startTicking(): void {
     if(!this.timer) {
-      this.timer = setInterval(() => this.tick(), AUDIO_RELAY_TICK);
+      this.timer = setInterval(() => this.clients.forEach((client) => this.tick(client)), AUDIO_RELAY_TICK);
     }
   }
 
@@ -304,50 +340,28 @@ export class DoorbirdAudioRelay {
   }
 
   // Send the bytes that are due by the wall clock: real audio when we have it, silence when the Doorbird has left us dry for too long.
-  private tick(): void {
-    const client = this.client;
-
-    if(!client) {
-      return;
-    }
-
+  private tick(client: RelayClient): void {
     const now = Date.now();
-    let due = Math.floor(((now - this.epoch) / 1000) * BYTES_PER_SECOND) - this.sent;
+    const due = Math.floor(((now - client.epoch) / 1000) * BYTES_PER_SECOND) - client.sent;
 
     if(due <= 0) {
       return;
     }
 
-    const parts: Buffer[] = [];
+    const available = client.queue.bytes;
+    const parts = DoorbirdAudioRelay.take(client.queue, due);
 
-    while((due > 0) && this.queue.length) {
-      const head = this.queue[0];
-
-      if(head.length <= due) {
-        parts.push(head);
-        this.queue.shift();
-        this.queued -= head.length;
-        due -= head.length;
-      } else {
-        parts.push(head.subarray(0, due));
-        this.queue[0] = head.subarray(due);
-        this.queued -= due;
-        due = 0;
-      }
-    }
-
-    if(this.queue.length) {
-      this.emptySince = 0;
-    } else if(due > 0) {
+    if(client.queue.bytes) {
+      client.emptySince = 0;
+    } else if(due > available) {
       // Nothing left. Give the Doorbird a moment before we fill the gap with silence, its blocks arrive every 128 ms.
-      if(!this.emptySince) {
-        this.emptySince = now;
+      if(!client.emptySince) {
+        client.emptySince = now;
       }
 
-      if((now - this.emptySince) >= AUDIO_RELAY_GAP_TOLERANCE) {
-        parts.push(Buffer.alloc(due, SILENCE));
-        this.statistics.padded += due;
-        due = 0;
+      if((now - client.emptySince) >= AUDIO_RELAY_GAP_TOLERANCE) {
+        parts.push(Buffer.alloc(due - available, SILENCE));
+        this.statistics.padded += due - available;
       }
     }
 
@@ -357,7 +371,7 @@ export class DoorbirdAudioRelay {
 
     const data = parts.length === 1 ? parts[0] : Buffer.concat(parts);
 
-    this.sent += data.length;
-    client.write(data);
+    client.sent += data.length;
+    client.socket.write(data);
   }
 }

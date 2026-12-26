@@ -15,7 +15,7 @@ const TIMEOUT = 5000;
 
 // Fetch a Doorbird API URL with a timeout. Credentials go in the URL, the same way the plugin sends them.
 async function get(doorbird, path, auth = true) {
-  const credentials = auth ? doorbird.username + ":" + doorbird.password + "@" : "";
+  const credentials = auth ? encodeURIComponent(doorbird.username) + ":" + encodeURIComponent(doorbird.password) + "@" : "";
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT);
   const start = Date.now();

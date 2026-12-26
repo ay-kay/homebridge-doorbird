@@ -14,7 +14,7 @@
  */
 import { ChildProcess, spawn } from "child_process";
 import { ClientRequest, IncomingMessage } from "http";
-import { Socket, createSocket } from "dgram";
+import { Socket, SocketType, createSocket } from "dgram";
 import { redactUrl } from "./doorbird-util.js";
 
 // Parameters for the SDP description we hand to the talkback FFmpeg.
@@ -58,10 +58,10 @@ export const TALKBACK_FFMPEG_COMMAND = "-hide_banner -nostats -loglevel warning 
   " -fflags nobuffer -flags low_delay -max_delay 0 -reorder_queue_size 0 -f sdp -c:a libopus -i pipe:0" +
   " -map 0:a:0 -vn -acodec pcm_mulaw -ar 8000 -ac 1 -flush_packets 1 -f mulaw pipe:1";
 
-// Bind a UDP socket to a port to see whether it's available.
-function probeUdpPort(port: number): Promise<number | null> {
+// Bind a UDP socket to a port to see whether it's available. Port 0 finds a free one.
+export function probeUdpPort(port: number, type: SocketType = "udp4"): Promise<number | null> {
   return new Promise((resolve) => {
-    const socket = createSocket("udp4");
+    const socket = createSocket(type);
 
     socket.once("error", () => {
       socket.close();
@@ -239,6 +239,9 @@ export class DoorbirdTalkback {
     request.on("error", (error: Error) => {
       this.fail(generation, "unable to send audio to the Doorbird: " + error.message);
     });
+
+    // The Doorbird hung up. After an answer, there is no error to tell us.
+    request.on("close", () => this.fail(generation, "the Doorbird closed the connection."));
 
     request.on("response", (response: IncomingMessage) => {
       response.resume();

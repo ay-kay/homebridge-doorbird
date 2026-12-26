@@ -7,6 +7,7 @@
  */
 import { ChildProcess, spawn } from "child_process";
 import { Socket, createSocket } from "dgram";
+import { isIPv6 } from "net";
 import { Writable } from "stream";
 import execa from "execa";
 import { Logging, StreamRequestCallback } from "homebridge";
@@ -24,24 +25,44 @@ export class FfmpegProcess {
   private timeout?: NodeJS.Timeout;
   private delegate: DoorbirdStreamingDelegate;
 
-  constructor(delegate: DoorbirdStreamingDelegate, sessionId: string, command: string, returnPort: number, callback: StreamRequestCallback) {
+  constructor(delegate: DoorbirdStreamingDelegate, sessionId: string, command: string, address: string, returnPort: number, callback?: StreamRequestCallback) {
     this.debug = delegate.platform.debug.bind(delegate.platform);
     this.delegate = delegate;
     this.log = delegate.platform.log;
 
     let started = false;
+    let output = "";
+
+    // Tell HomeKit how the start went. It gets one answer per session, also when we retry.
+    const answer = (error?: Error): boolean => {
+      const pending = callback;
+
+      callback = undefined;
+      pending?.(error);
+
+      return pending !== undefined;
+    };
+
+    // End the session because of an error. If HomeKit believes that the stream is running, tell it to stop.
+    const abandon = (error: Error): void => {
+      delegate.stopStream(sessionId);
+
+      if(!answer(error)) {
+        delegate.controller.forceStopStreamingSession(sessionId);
+      }
+    };
 
     // Never log the Doorbird credentials embedded in the stream URLs.
     this.debug("%s: ffmpeg command: %s %s", delegate.name, delegate.videoProcessor, redactUrl(command));
 
-    const socket = createSocket("udp4");
+    const socket = createSocket(isIPv6(address) ? "udp6" : "udp4");
 
     this.socket = socket;
 
     // Handle network errors.
     socket.on("error", (error: Error) => {
-      this.log.error("%s: Socket error: ", delegate.name, error.name);
-      delegate.stopStream(sessionId);
+      this.log.error("%s: Socket error: %s", delegate.name, error.message);
+      abandon(error);
     });
 
     // Kill zombie video streams.
@@ -72,13 +93,17 @@ export class FfmpegProcess {
 
     if(this.process.stderr) {
       this.process.stderr.on("data", (data) => {
-        if(!started) {
-          started = true;
-          this.debug("%s: Received the first frame.", delegate.name);
+        // HomeKit waits only a few seconds for an answer, so we give it as soon as FFmpeg runs.
+        answer();
 
-          // Always remember to execute the callback once we're setup.
-          if(callback) {
-            callback();
+        // FFmpeg prints its version long before it has connected to anything. The stream has started once it reports its output.
+        if(!started) {
+          output += (data as Buffer).toString();
+
+          if(/^(Output #0|frame=)/m.test(output)) {
+            started = true;
+            output = "";
+            this.debug("%s: The stream has started.", delegate.name);
           }
         }
 
@@ -99,42 +124,31 @@ export class FfmpegProcess {
     // Error handling.
     this.process.on("error", (error: Error) => {
       this.log.error("%s: Unable to start stream: %s.", delegate.name, redactUrl(error.message));
-      if(callback) {
-        callback(new Error("ffmpeg process creation failed!"));
-        delegate.stopStream(sessionId);
-      }
+      abandon(new Error("ffmpeg process creation failed!"));
     });
 
     // Handle the end of our process - graceful and otherwise.
     this.process.on("exit", (code: number, signal: NodeJS.Signals) => {
-      const message = "%s: ffmpeg exited with code: " + code + " and signal: " + signal;
+      const message = "ffmpeg exited with code: " + code + " and signal: " + signal;
 
-      if(code === null || code === 255) {
-        if(this.killing) {
-          this.debug(message + " (Expected)", delegate.name);
-        } else {
-          this.log.error(message + " (Unexpected)", delegate.name);
-        }
-      } else {
-        this.log.error(message + " (Error)", delegate.name);
-        this.stderrTail.forEach((line: string) => this.log.error("%s: ffmpeg: %s", delegate.name, line));
-
-        // Release the watchdog socket so a retry can bind the same return port.
-        this.closeSocket();
-
-        // The Doorbird refuses new streams while it is busy with its own events (ring, motion). Give it another chance before we fail.
-        if(!started && callback && delegate.retryStream(sessionId, callback)) {
-          return;
-        }
-
-        delegate.stopStream(sessionId);
-
-        if(!started && callback) {
-          callback(new Error(message));
-        } else {
-          delegate.controller.forceStopStreamingSession(sessionId);
-        }
+      if(this.killing) {
+        this.debug("%s: " + message + " (Expected)", delegate.name);
+        return;
       }
+
+      this.log.error("%s: " + message + " (Error)", delegate.name);
+      this.stderrTail.forEach((line: string) => this.log.error("%s: ffmpeg: %s", delegate.name, line));
+
+      // Release the watchdog so that a retry can bind the same return port, and is not stopped by the old timer.
+      clearTimeout(this.timeout);
+      this.closeSocket();
+
+      // The Doorbird refuses new streams while it is busy with its own events (ring, motion). Give it another chance before we fail.
+      if(!started && delegate.retryStream(sessionId, callback)) {
+        return;
+      }
+
+      abandon(new Error(delegate.name + ": " + message));
     });
   }
 

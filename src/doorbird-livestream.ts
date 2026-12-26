@@ -419,6 +419,11 @@ export class DoorbirdLivestream extends EventEmitter<LivestreamEvents> {
     return LIVESTREAM_SEGMENT_LENGTH;
   }
 
+  // The Doorbird's audio for a live view that streams the video directly: the relay owns the Doorbird's single audio channel while the buffer runs.
+  public get audioUrl(): string {
+    return this.audioRelay.url;
+  }
+
   // Wait until the buffer is ready, or give up after the timeout.
   public whenReady(timeout: number): Promise<boolean> {
     if(this.isReady) {
